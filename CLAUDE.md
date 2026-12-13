@@ -65,6 +65,14 @@ the probe is redone through `api.fxtwitter.com`, and the formats come back as
   `/photo/N` link skips yt-dlp and probes fxtwitter directly. `/file` fetches
   the photo from `pbs.twimg.com` (`?name=orig`) in Go, not through yt-dlp,
   never following redirects.
+- If fxtwitter fails (its first attempt errors), `fetchFxTweet` tries
+  `api.vxtwitter.com/i/status/<id>` once, converted to fxtwitter's shape, before
+  fxtwitter's remaining retries. vxtwitter lists one mp4 per video (the best),
+  so that format is `fx-0`. In Dec 2026 fxtwitter 404'd every sensitive tweet
+  for a stretch while vxtwitter still served them. Log lines: `outcome=fallback`
+  then `vxtwitter.request`. Each lookup ends with one `twitter.lookup` line
+  (`source=` on success, both services' errors on failure). Probe and resolve
+  lines also carry `source`.
 - If age-restricted tweets break, first check the production logs for the probe
   error text. A new yt-dlp wording means `sensitiveMediaRe` needs updating.
 - Never log tweet IDs or URLs (privacy rule across the whole backend: only the

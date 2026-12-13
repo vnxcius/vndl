@@ -13,6 +13,12 @@ versioning follows [Semantic Versioning](https://semver.org/).
   list each one. For a tweet with both a video and photos, use a photo's
   `.../photo/N` link to get its photos.
 
+### Fixed
+
+- Age-restricted Twitter/X videos download again when the usual lookup
+  service is down: a second service is tried. It offers only the best
+  quality, so the quality list may have a single entry.
+
 ## [1.13.1] - 2026-11-09
 
 ### Fixed

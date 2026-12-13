@@ -31,6 +31,7 @@ const (
 
 var (
 	fxAPIBase    = "https://api.fxtwitter.com"
+	vxAPIBase    = "https://api.vxtwitter.com"
 	fxRetryDelay = time.Second
 	fxHTTPClient = &http.Client{
 		Timeout: 10 * time.Second,
@@ -73,6 +74,9 @@ type fxPhoto struct {
 }
 
 type fxTweet struct {
+	// source names the service that answered ("fxtwitter" or "vxtwitter"),
+	// for logs.
+	source string
 	ID     string `json:"id"`
 	Text   string `json:"text"`
 	Author struct {
@@ -172,7 +176,7 @@ func ProbeFx(ctx context.Context, raw string, log *slog.Logger) (*Metadata, erro
 			"photos", len(tweet.Media.Photos), "error", errNoFxMedia.Error())
 		return nil, errNoFxMedia
 	}
-	fields := []any{"status", "ok", "videos", len(tweet.Media.Videos), "photos", len(tweet.Media.Photos),
+	fields := []any{"status", "ok", "source", tweet.source, "videos", len(tweet.Media.Videos), "photos", len(tweet.Media.Photos),
 		"formats", len(meta.Formats)}
 	if videoFormats > 0 {
 		fields = append(fields, "top_height", meta.Formats[0].Height, "duration_s", meta.Duration)
@@ -213,7 +217,7 @@ func ResolveFxURL(ctx context.Context, raw, formatID string, log *slog.Logger) (
 		log.Warn("fxtwitter.resolve", "status", "error", "error", err.Error())
 		return "", err
 	}
-	log.Info("fxtwitter.resolve", "status", "ok",
+	log.Info("fxtwitter.resolve", "status", "ok", "source", tweet.source,
 		"variants", len(variants), "picked", fxFormatPrefix+strconv.Itoa(pick.Bitrate),
 		"exact_match", exact, "media_host", u.Hostname())
 	return pick.URL, nil
@@ -272,12 +276,12 @@ func fetchFxTweet(ctx context.Context, raw string, log *slog.Logger) (*fxTweet, 
 
 	tweet, cached := fxCacheGet(tweetID)
 	if cached {
-		log.Info("fxtwitter.request", "outcome", "cache_hit")
+		log.Info("fxtwitter.request", "outcome", "cache_hit", "source", tweet.source)
 		return tweet, nil
 	}
 
 	endpoint := fxAPIBase + "/i/status/" + tweetID
-	var err error
+	var err, vxErr error
 	// fxtwitter intermittently 404s a tweet it then serves on the next try.
 	for attempt := 1; attempt <= fxMaxAttempts; attempt++ {
 		if attempt > 1 {
@@ -297,6 +301,19 @@ func fetchFxTweet(ctx context.Context, raw string, log *slog.Logger) (*fxTweet, 
 		switch {
 		case err == nil:
 			log.Info("fxtwitter.request", append(fields, "outcome", "ok")...)
+		case attempt == 1 && ctx.Err() == nil:
+			// fxtwitter stopped seeing age-restricted tweets (2026-12); try
+			// vxtwitter before spending the remaining retries.
+			log.Warn("fxtwitter.request", append(fields, "outcome", "fallback", "error", err.Error())...)
+			var vxTweet *fxTweet
+			if vxTweet, vxErr = fetchVxTweet(ctx, tweetID, log); vxErr == nil {
+				tweet, err = vxTweet, nil
+				break
+			}
+			if !retry {
+				break
+			}
+			continue
 		case retry && attempt < fxMaxAttempts:
 			log.Warn("fxtwitter.request", append(fields, "outcome", "retry", "error", err.Error())...)
 			continue
@@ -306,8 +323,16 @@ func fetchFxTweet(ctx context.Context, raw string, log *slog.Logger) (*fxTweet, 
 		break
 	}
 	if err != nil {
+		if vxErr != nil {
+			err = fmt.Errorf("%w; %v", err, vxErr) // reaches request.completed as fallback_error
+		}
+		log.Warn("twitter.lookup", "outcome", "failed", "error", err.Error())
 		return nil, err
 	}
+	if tweet.source == "" {
+		tweet.source = "fxtwitter"
+	}
+	log.Info("twitter.lookup", "outcome", "ok", "source", tweet.source)
 	fxCacheSet(tweetID, tweet)
 	return tweet, nil
 }
@@ -362,6 +387,78 @@ func fxRequest(ctx context.Context, endpoint string) (tweet *fxTweet, status int
 	return &body.Tweet, status, false, nil
 }
 
+type vxTweet struct {
+	TweetID  string `json:"tweetID"`
+	Text     string `json:"text"`
+	UserName string `json:"user_name"`
+	Media    []struct {
+		Type           string  `json:"type"`
+		URL            string  `json:"url"`
+		ThumbnailURL   string  `json:"thumbnail_url"`
+		DurationMillis float64 `json:"duration_millis"`
+		Size           struct {
+			Width  int `json:"width"`
+			Height int `json:"height"`
+		} `json:"size"`
+	} `json:"media_extended"`
+}
+
+// fetchVxTweet looks the tweet up on vxtwitter and converts it to fxtwitter's
+// shape. vxtwitter lists one mp4 per video (its best), so that video gets a
+// single fx-0 format. Logs only status and timing, like fxtwitter.
+func fetchVxTweet(ctx context.Context, tweetID string, log *slog.Logger) (*fxTweet, error) {
+	start := time.Now()
+	vx, status, err := vxRequest(ctx, vxAPIBase+"/i/status/"+tweetID)
+	fields := []any{"http_status", status, "duration_ms", time.Since(start).Milliseconds()}
+	if err != nil {
+		log.Warn("vxtwitter.request", append(fields, "outcome", "failed", "error", err.Error())...)
+		return nil, err
+	}
+	log.Info("vxtwitter.request", append(fields, "outcome", "ok")...)
+
+	t := &fxTweet{source: "vxtwitter", ID: vx.TweetID, Text: vx.Text}
+	t.Author.Name = vx.UserName
+	for _, m := range vx.Media {
+		switch m.Type {
+		case "video", "gif":
+			v := fxVideo{ThumbnailURL: m.ThumbnailURL, Duration: m.DurationMillis / 1000}
+			if u, err := url.Parse(m.URL); err == nil && strings.HasSuffix(u.Path, ".mp4") {
+				v.Variants = []fxVariant{{URL: m.URL, ContentType: "video/mp4"}}
+			}
+			t.Media.Videos = append(t.Media.Videos, v)
+		case "image":
+			t.Media.Photos = append(t.Media.Photos, fxPhoto{URL: m.URL, Width: m.Size.Width, Height: m.Size.Height})
+		}
+	}
+	return t, nil
+}
+
+func vxRequest(ctx context.Context, endpoint string) (*vxTweet, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", "vndl (+https://dl.vncius.dev)")
+
+	resp, err := fxHTTPClient.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err // drop the request URL — it carries the tweet ID
+		}
+		return nil, 0, fmt.Errorf("vxtwitter: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, fmt.Errorf("vxtwitter: http %d", resp.StatusCode)
+	}
+	var vx vxTweet
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&vx); err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("vxtwitter: decode: %w", err)
+	}
+	return &vx, resp.StatusCode, nil
+}
+
 // mp4Variants returns progressive mp4 variants, highest bitrate first.
 func mp4Variants(v *fxVideo) []fxVariant {
 	var out []fxVariant
@@ -408,7 +505,7 @@ func ResolveFxPhoto(ctx context.Context, raw, formatID string, log *slog.Logger)
 		log.Warn("fxtwitter.resolve", "status", "error", "error", err.Error())
 		return "", "", err
 	}
-	log.Info("fxtwitter.resolve", "status", "ok", "photos", len(tweet.Media.Photos), "media_host", u.Hostname())
+	log.Info("fxtwitter.resolve", "status", "ok", "source", tweet.source, "photos", len(tweet.Media.Photos), "media_host", u.Hostname())
 	return photoSized(u, "orig"), photoExt(u), nil
 }
 

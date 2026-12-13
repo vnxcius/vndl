@@ -45,7 +45,85 @@ func fakeFx(t *testing.T, body string, failFirst int) *atomic.Int32 {
 	oldBase, oldDelay := fxAPIBase, fxRetryDelay
 	fxAPIBase, fxRetryDelay = srv.URL, 0
 	t.Cleanup(func() { fxAPIBase, fxRetryDelay = oldBase, oldDelay })
+	fakeVx(t, "") // vxtwitter fails unless a test says otherwise
 	return &calls
+}
+
+// fakeVx serves body for vxtwitter lookups, or a 403 when body is empty.
+func fakeVx(t *testing.T, body string) *atomic.Int32 {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/i/status/2090883552552591439" {
+			t.Errorf("unexpected vx path %q", r.URL.Path)
+		}
+		if body == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	old := vxAPIBase
+	vxAPIBase = srv.URL
+	t.Cleanup(func() { vxAPIBase = old })
+	return &calls
+}
+
+const vxSample = `{"tweetID":"2090883552552591439","text":"hello\nworld","user_name":"Doji","media_extended":[
+{"type":"video","url":"https://video.twimg.com/amplify_video/1/vid/avc1/2482x2160/a.mp4","thumbnail_url":"https://pbs.twimg.com/t.jpg","duration_millis":47534,"size":{"width":2482,"height":2160}},
+{"type":"image","url":"https://pbs.twimg.com/media/b.jpg","size":{"width":800,"height":600}}]}`
+
+// Regression: fxtwitter 404s every age-restricted tweet since 2026-12;
+// vxtwitter still serves them.
+func TestProbeFxFallsBackToVxtwitter(t *testing.T) {
+	fxCalls := fakeFx(t, fxSample, fxMaxAttempts)
+	vxCalls := fakeVx(t, vxSample)
+
+	var logs bytes.Buffer
+	meta, err := ProbeFx(context.Background(), tweetURL, slog.New(slog.NewJSONHandler(&logs, nil)))
+	if err != nil {
+		t.Fatalf("ProbeFx: %v", err)
+	}
+	for _, want := range []string{`"outcome":"fallback"`, `"msg":"vxtwitter.request"`, `"msg":"twitter.lookup","op":"probe","outcome":"ok","source":"vxtwitter"`, `"source":"vxtwitter","videos":1`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs missing %s:\n%s", want, logs.String())
+		}
+	}
+	if fxCalls.Load() != 1 || vxCalls.Load() != 1 {
+		t.Errorf("calls fx=%d vx=%d, want 1 each", fxCalls.Load(), vxCalls.Load())
+	}
+	for _, leak := range []string{"2090883552552591439", "twimg.com", "http://", "https://"} {
+		if strings.Contains(logs.String(), leak) {
+			t.Errorf("logs leak %q:\n%s", leak, logs.String())
+		}
+	}
+	if meta.Title != "Doji - hello" || meta.Duration != 47.534 {
+		t.Errorf("meta = %+v", meta)
+	}
+	if len(meta.Formats) != 2 || meta.Formats[0].ID != "fx-0" || meta.Formats[0].Height != 2160 || meta.Formats[1].ID != "fximg-1" {
+		t.Fatalf("formats = %+v", meta.Formats)
+	}
+	got, err := ResolveFxURL(context.Background(), tweetURL, "fx-0", discard)
+	if err != nil || !strings.HasSuffix(got, "/a.mp4") {
+		t.Errorf("resolve fx-0 -> %q, %v", got, err)
+	}
+}
+
+func TestProbeFxFailsWhenBothSourcesFail(t *testing.T) {
+	fxCalls := fakeFx(t, fxSample, fxMaxAttempts)
+	var logs bytes.Buffer
+	_, err := ProbeFx(context.Background(), tweetURL, slog.New(slog.NewJSONHandler(&logs, nil)))
+	if err == nil || err.Error() != "fxtwitter: http 404; vxtwitter: http 403" {
+		t.Fatalf("err = %v, want both sources' errors", err)
+	}
+	if !strings.Contains(logs.String(), `"msg":"twitter.lookup","op":"probe","outcome":"failed"`) {
+		t.Errorf("logs missing the failed lookup summary:\n%s", logs.String())
+	}
+	if fxCalls.Load() != fxMaxAttempts {
+		t.Errorf("fx calls = %d, want %d", fxCalls.Load(), fxMaxAttempts)
+	}
 }
 
 func TestProbeFxRetriesTransient404(t *testing.T) {
@@ -58,7 +136,7 @@ func TestProbeFxRetriesTransient404(t *testing.T) {
 	}
 
 	out := logs.String()
-	for _, want := range []string{`"outcome":"retry"`, `"http_status":404`, `"outcome":"ok"`, `"msg":"fxtwitter.probe"`, `"formats":2`} {
+	for _, want := range []string{`"outcome":"fallback"`, `"msg":"vxtwitter.request"`, `"http_status":404`, `"outcome":"ok"`, `"msg":"fxtwitter.probe"`, `"formats":2`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("logs missing %s:\n%s", want, out)
 		}
